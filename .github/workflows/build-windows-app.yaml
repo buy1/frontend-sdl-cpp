@@ -102,7 +102,7 @@ jobs:
           Get-Content "$manifestDir\vcpkg.json"
 
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ github.workspace }}\vcpkg-binary-cache
           key: vcpkg-portable-x64-windows-${{ hashFiles('vcpkg-manifest/*.json') }}
@@ -240,28 +240,41 @@ jobs:
           $packageDir = "${{ github.workspace }}/stage/$Env:PACKAGE_NAME"
           # Only Windows itself on PATH, so the loader cannot pick up DLLs from the build tree.
           $Env:PATH = "$Env:SystemRoot\System32;$Env:SystemRoot;$Env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          # The packaged projectMSDL.properties configures a log file in the user's config dir.
+          # It only appears if the app found and loaded that file, so it proves the default config is used.
+          $logFiles = @("$Env:APPDATA\projectM\projectMSDL.log", "$Env:LOCALAPPDATA\projectM\projectMSDL.log")
+          Remove-Item $logFiles -Force -ErrorAction SilentlyContinue
           $proc = Start-Process -FilePath "$packageDir/projectMSDL.exe" -WorkingDirectory $packageDir -PassThru
           $exited = $proc.WaitForExit(20000)
           if (-not $exited) {
             Write-Host "projectMSDL.exe is still running after 20 seconds; stopping it."
             Stop-Process -Id $proc.Id -Force
-            exit 0
+            $proc.WaitForExit()
+          } else {
+            $code = $proc.ExitCode
+            Write-Host ("projectMSDL.exe exited with code {0} (0x{1:X8})" -f $code, $code)
+            # Loader failures: DLL not found, bad image, entry point not found, DLL init failed.
+            $loaderFailures = @{
+              ([int]0xC0000135) = "STATUS_DLL_NOT_FOUND"
+              ([int]0xC000007B) = "STATUS_INVALID_IMAGE_FORMAT"
+              ([int]0xC0000139) = "STATUS_ENTRYPOINT_NOT_FOUND"
+              ([int]0xC0000142) = "STATUS_DLL_INIT_FAILED"
+            }
+            if ($loaderFailures.ContainsKey([int]$code)) {
+              Write-Host "::error::projectMSDL.exe failed to load: $($loaderFailures[[int]$code])"
+              exit 1
+            }
           }
-          $code = $proc.ExitCode
-          Write-Host ("projectMSDL.exe exited with code {0} (0x{1:X8})" -f $code, $code)
-          # Loader failures: DLL not found, bad image, entry point not found, DLL init failed.
-          $loaderFailures = @{
-            ([int]0xC0000135) = "STATUS_DLL_NOT_FOUND"
-            ([int]0xC000007B) = "STATUS_INVALID_IMAGE_FORMAT"
-            ([int]0xC0000139) = "STATUS_ENTRYPOINT_NOT_FOUND"
-            ([int]0xC0000142) = "STATUS_DLL_INIT_FAILED"
-          }
-          if ($loaderFailures.ContainsKey([int]$code)) {
-            Write-Host "::error::projectMSDL.exe failed to load: $($loaderFailures[[int]$code])"
+          $log = $logFiles | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $log) {
+            Write-Host "::error::No projectMSDL.log was written: the packaged projectMSDL.properties was not loaded."
             exit 1
           }
-          # Any other early exit is expected here: the runner has no OpenGL 3.3 capable GPU.
-          Write-Host "The executable and all of its DLLs loaded; exiting without a usable OpenGL context is expected on the runner."
+          Write-Host "Application log ($log):"
+          Get-Content $log
+          # An early exit (code 78, POCO's EXIT_CONFIG, from an exception during startup) is expected
+          # here: the runner has no OpenGL 3.3 capable GPU. The log above shows the reason.
+          Write-Host "The executable and all of its DLLs loaded, and it read the packaged configuration."
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
