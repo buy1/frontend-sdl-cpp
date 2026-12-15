@@ -1,0 +1,284 @@
+# Portable Windows app build
+# Builds a self-contained, portable Windows x64 package of projectMSDL that runs on a clean
+# Windows 10/11 machine: unzip the artifact and double-click projectMSDL.exe.
+#
+# Unlike release-windows.yaml, this workflow needs no secrets:
+# - libprojectM is built from source, from the buy1/projectm fork (projectmRef), instead of
+#   the vcpkg/NuGet "projectm" package.
+# - All other dependencies (SDL2, POCO, FreeType, GLEW) come from public vcpkg, using the
+#   repository's vcpkg.json with the "projectm" dependency removed.
+name: Build Portable Windows App
+
+on:
+  workflow_dispatch:
+    inputs:
+      frontendRef:
+        description: "frontend-sdl-cpp Git reference (branch, tag or commit). Empty: the commit the workflow runs on."
+        required: false
+        default: ""
+        type: string
+      projectmRef:
+        description: "buy1/projectm Git reference (branch, tag or commit) to build libprojectM from"
+        required: false
+        default: "master"
+        type: string
+  push:
+    branches:
+      - master
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows, x64 (portable)
+    runs-on: windows-latest
+    env:
+      PACKAGE_NAME: projectM-Windows-x64
+      PROJECTM_REPOSITORY: buy1/projectm
+      PROJECTM_REF: ${{ inputs.projectmRef || 'master' }}
+      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-binary-cache
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}\\vcpkg-binary-cache,readwrite"
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout projectMSDL Sources
+        uses: actions/checkout@v6
+        with:
+          path: frontend-sdl2
+          ref: ${{ inputs.frontendRef }}
+          submodules: recursive
+
+      - name: Checkout libprojectM Sources (${{ env.PROJECTM_REPOSITORY }}@${{ env.PROJECTM_REF }})
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.PROJECTM_REPOSITORY }}
+          ref: ${{ env.PROJECTM_REF }}
+          path: projectm
+          submodules: recursive
+
+      - name: Checkout Cream of the Crop preset pack
+        uses: actions/checkout@v6
+        with:
+          repository: projectM-visualizer/presets-cream-of-the-crop
+          path: presets-cream-of-the-crop
+
+      - name: Checkout Milkdrop Texture Pack
+        uses: actions/checkout@v6
+        with:
+          repository: projectM-visualizer/presets-milkdrop-texture-pack
+          path: presets-milkdrop-texture-pack
+
+      - name: Checkout vcpkg
+        uses: actions/checkout@v6
+        with:
+          repository: microsoft/vcpkg
+          path: vcpkg
+
+      - name: Bootstrap vcpkg
+        run: |
+          & "$Env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          New-Item -ItemType Directory -Force -Path "$Env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+
+      # Same dependencies and baseline as the repository's vcpkg manifest, minus "projectm",
+      # which is built from source below.
+      - name: Create vcpkg manifest without projectm
+        run: |
+          $manifestDir = "${{ github.workspace }}\vcpkg-manifest"
+          New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
+          $manifest = Get-Content -Raw "${{ github.workspace }}\frontend-sdl2\vcpkg.json" | ConvertFrom-Json
+          $manifest.dependencies = @($manifest.dependencies | Where-Object {
+            $name = if ($_ -is [string]) { $_ } else { $_.name }
+            $name -ne "projectm"
+          })
+          $manifest | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 "$manifestDir\vcpkg.json"
+          Copy-Item "${{ github.workspace }}\frontend-sdl2\vcpkg-configuration.json" $manifestDir
+          Get-Content "$manifestDir\vcpkg.json"
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}\vcpkg-binary-cache
+          key: vcpkg-portable-x64-windows-${{ hashFiles('vcpkg-manifest/*.json') }}
+          restore-keys: |
+            vcpkg-portable-x64-windows-
+
+      - name: Build/Install libprojectM
+        run: |
+          git -C projectm log -1 --format="Building libprojectM from ${{ env.PROJECTM_REPOSITORY }} commit %H: %s"
+          cmake -A x64 `
+            -S "${{ github.workspace }}/projectm" `
+            -B "${{ github.workspace }}/cmake-build-libprojectm" `
+            -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install-libprojectm" `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" `
+            -DBUILD_SHARED_LIBS=ON `
+            -DENABLE_PLAYLIST=ON `
+            -DENABLE_SYSTEM_GLM=OFF `
+            -DENABLE_SYSTEM_PROJECTM_EVAL=OFF `
+            -DBUILD_TESTING=OFF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build "${{ github.workspace }}/cmake-build-libprojectm" --config Release --parallel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --install "${{ github.workspace }}/cmake-build-libprojectm" --config Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build projectMSDL
+        run: |
+          cmake -A x64 `
+            -S "${{ github.workspace }}/frontend-sdl2" `
+            -B "${{ github.workspace }}/cmake-build-frontend-sdl2" `
+            -DCMAKE_TOOLCHAIN_FILE="$Env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_DIR="${{ github.workspace }}/vcpkg-manifest" `
+            -DVCPKG_INSTALLED_DIR="${{ github.workspace }}/vcpkg_installed" `
+            -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install-libprojectm" `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" `
+            -DPRESET_DIRS="${{ github.workspace }}/presets-cream-of-the-crop" `
+            -DTEXTURE_DIRS="${{ github.workspace }}/presets-milkdrop-texture-pack/textures" `
+            -DENABLE_INSTALL_BDEPS=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build "${{ github.workspace }}/cmake-build-frontend-sdl2" --config Release --parallel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Locate MSVC tools
+        run: |
+          $vswhere = "${Env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Parent.Parent.Name } | Select-Object -Last 1
+          $crtDir = Get-ChildItem "$vsPath\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+            Where-Object { $_.Parent.Parent.Name -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version]$_.Parent.Parent.Name }, Name | Select-Object -Last 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vsPath" }
+          if (-not $crtDir) { throw "MSVC CRT redistributable directory not found under $vsPath" }
+          Write-Host "dumpbin: $($dumpbin.FullName)"
+          Write-Host "MSVC CRT redist: $($crtDir.FullName)"
+          "DUMPBIN=$($dumpbin.FullName)" >> $Env:GITHUB_ENV
+          "MSVC_CRT_DIR=$($crtDir.FullName)" >> $Env:GITHUB_ENV
+
+      - name: Stage portable package
+        run: |
+          $buildDir = "${{ github.workspace }}/cmake-build-frontend-sdl2"
+          $packageDir = "${{ github.workspace }}/stage/$Env:PACKAGE_NAME"
+          $projectmBin = "${{ github.workspace }}/install-libprojectm/bin"
+
+          # libprojectM is not a vcpkg package, so vcpkg's app-local deployment does not copy its
+          # DLLs next to the executable. Put them there and on PATH so ENABLE_INSTALL_BDEPS finds them.
+          $exe = Get-ChildItem "$buildDir/src/Release/projectMSDL.exe"
+          Copy-Item "$projectmBin/*.dll" $exe.Directory.FullName
+          $Env:PATH = "$projectmBin;${{ github.workspace }}/vcpkg_installed/x64-windows/bin;$Env:PATH"
+
+          cmake --install $buildDir --config Release --prefix $packageDir
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          # ENABLE_INSTALL_BDEPS excludes everything in system32, which includes the MSVC runtime
+          # on the build machine but not on a clean Windows install: bundle it app-locally.
+          Copy-Item "$Env:MSVC_CRT_DIR/*.dll" $packageDir
+
+          # Fill in any non-system DLL the install step missed, following dependencies recursively.
+          $searchDirs = @($projectmBin, "${{ github.workspace }}/vcpkg_installed/x64-windows/bin")
+          do {
+            $added = 0
+            foreach ($bin in Get-ChildItem $packageDir -File | Where-Object Extension -in '.exe', '.dll') {
+              $deps = & $Env:DUMPBIN /nologo /dependents $bin.FullName | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+              foreach ($dep in $deps) {
+                if (Test-Path (Join-Path $packageDir $dep)) { continue }
+                foreach ($dir in $searchDirs) {
+                  $candidate = Join-Path $dir $dep
+                  if (Test-Path $candidate) {
+                    Write-Host "Bundling $dep (needed by $($bin.Name)) from $dir"
+                    Copy-Item $candidate $packageDir
+                    $added++
+                    break
+                  }
+                }
+              }
+            }
+          } while ($added -gt 0)
+
+          Get-ChildItem $packageDir -File | Format-Table Name, Length -AutoSize
+          $presetCount = (Get-ChildItem "$packageDir/presets" -Recurse -File -Filter *.milk).Count
+          $textureCount = (Get-ChildItem "$packageDir/textures" -Recurse -File).Count
+          Write-Host "Presets: $presetCount, textures: $textureCount"
+          if ($presetCount -eq 0) { throw "No presets were packaged" }
+          if ($textureCount -eq 0) { throw "No textures were packaged" }
+          if (-not (Test-Path "$packageDir/projectMSDL.properties")) { throw "projectMSDL.properties is missing from the package" }
+
+      - name: "Smoke test: DLL dependencies resolve from the package"
+        run: |
+          $packageDir = "${{ github.workspace }}/stage/$Env:PACKAGE_NAME"
+          $sys32 = "$Env:SystemRoot\System32"
+          # MSVC runtime DLLs live in system32 on the runner but are not part of a clean Windows install.
+          $redistPattern = '^(vcruntime|msvcp|concrt|vccorlib|vcomp|vcamp|mfc)\d+.*\.dll$'
+          $failures = @()
+          foreach ($bin in Get-ChildItem $packageDir -File | Where-Object Extension -in '.exe', '.dll') {
+            $output = & $Env:DUMPBIN /nologo /dependents $bin.FullName
+            if ($LASTEXITCODE) { throw "dumpbin failed on $($bin.Name)" }
+            $deps = $output | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+            foreach ($dep in $deps) {
+              if (Test-Path (Join-Path $packageDir $dep)) { $where = "package" }
+              elseif ($dep -match '^(api|ext)-ms-win-') { $where = "Windows API set" }
+              elseif ($dep -notmatch $redistPattern -and (Test-Path (Join-Path $sys32 $dep))) { $where = "Windows system" }
+              else { $where = "MISSING"; $failures += "$($bin.Name) -> $dep" }
+              Write-Host ("{0,-28} -> {1,-36} [{2}]" -f $bin.Name, $dep, $where)
+            }
+          }
+          if ($failures.Count) {
+            Write-Host "::error::Unresolved DLL dependencies: $($failures -join ', ')"
+            exit 1
+          }
+          Write-Host "All DLL dependencies resolve from the package or Windows itself."
+
+      - name: "Smoke test: launch the packaged executable"
+        run: |
+          $packageDir = "${{ github.workspace }}/stage/$Env:PACKAGE_NAME"
+          # Only Windows itself on PATH, so the loader cannot pick up DLLs from the build tree.
+          $Env:PATH = "$Env:SystemRoot\System32;$Env:SystemRoot;$Env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          # The packaged projectMSDL.properties configures a log file in the user's config dir.
+          # It only appears if the app found and loaded that file, so it proves the default config is used.
+          $logFiles = @("$Env:APPDATA\projectM\projectMSDL.log", "$Env:LOCALAPPDATA\projectM\projectMSDL.log")
+          Remove-Item $logFiles -Force -ErrorAction SilentlyContinue
+          $proc = Start-Process -FilePath "$packageDir/projectMSDL.exe" -WorkingDirectory $packageDir -PassThru
+          $exited = $proc.WaitForExit(20000)
+          if (-not $exited) {
+            Write-Host "projectMSDL.exe is still running after 20 seconds; stopping it."
+            Stop-Process -Id $proc.Id -Force
+            $proc.WaitForExit()
+          } else {
+            $code = $proc.ExitCode
+            Write-Host ("projectMSDL.exe exited with code {0} (0x{1:X8})" -f $code, $code)
+            # Loader failures: DLL not found, bad image, entry point not found, DLL init failed.
+            $loaderFailures = @{
+              ([int]0xC0000135) = "STATUS_DLL_NOT_FOUND"
+              ([int]0xC000007B) = "STATUS_INVALID_IMAGE_FORMAT"
+              ([int]0xC0000139) = "STATUS_ENTRYPOINT_NOT_FOUND"
+              ([int]0xC0000142) = "STATUS_DLL_INIT_FAILED"
+            }
+            if ($loaderFailures.ContainsKey([int]$code)) {
+              Write-Host "::error::projectMSDL.exe failed to load: $($loaderFailures[[int]$code])"
+              exit 1
+            }
+          }
+          $log = $logFiles | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $log) {
+            Write-Host "::error::No projectMSDL.log was written: the packaged projectMSDL.properties was not loaded."
+            exit 1
+          }
+          Write-Host "Application log ($log):"
+          Get-Content $log
+          # An early exit (code 78, POCO's EXIT_CONFIG, from an exception during startup) is expected
+          # here: the runner has no OpenGL 3.3 capable GPU. The log above shows the reason.
+          Write-Host "The executable and all of its DLLs loaded, and it read the packaged configuration."
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: stage/
+          if-no-files-found: error
