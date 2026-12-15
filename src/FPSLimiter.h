@@ -39,9 +39,9 @@ public:
 
 protected:
 
-    uint32_t _lastTickCount{ 0 }; //!< Last SDL tick count, when a new frame was started.
-    uint32_t _targetFrameTime{ 0 }; //!< Targeted time per frame in milliseconds.
-    uint32_t _lastFrameTimes[10]{}; //!< Actual tick time of the last ten frames, including limiting delay.
+    uint64_t _lastCounter{ 0 }; //!< Last SDL performance counter, when a new frame was started.
+    double _targetFrameTime{ 0.0 }; //!< Targeted time per frame in seconds.
+    double _lastFrameTimes[10]{}; //!< Actual time of the last ten frames in seconds, including limiting delay.
     int _nextFrameTimesOffset{ 0 }; //!< Next offset to overwrite the _lastFrameTimes ring buffer.
 
 };
